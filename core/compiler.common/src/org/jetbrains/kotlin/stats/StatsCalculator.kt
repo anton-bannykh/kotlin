@@ -8,6 +8,7 @@ package org.jetbrains.kotlin.stats
 import org.jetbrains.kotlin.util.CompilerType
 import org.jetbrains.kotlin.util.DynamicStats
 import org.jetbrains.kotlin.util.GarbageCollectionStats
+import org.jetbrains.kotlin.util.MemoryStatsAccumulator
 import org.jetbrains.kotlin.util.PhaseType
 import org.jetbrains.kotlin.util.PlatformType
 import org.jetbrains.kotlin.util.SideStats
@@ -111,6 +112,8 @@ class StatsCalculator(val reportsData: ReportsData) {
         val gcStats = mutableMapOf<String, Pair<GarbageCollectionStats, Long>>()
         var jitTimeMillis: Long = 0
         var measuredCpuAndUserTime = true
+        // Null unless some unit tracked the memory
+        var memoryStats: MemoryStatsAccumulator? = null
 
         for (moduleStats in this) {
             if (name == null) {
@@ -162,6 +165,9 @@ class StatsCalculator(val reportsData: ReportsData) {
             }
             jitTimeMillis += moduleStats.jitTimeMillis ?: 0
             measuredCpuAndUserTime = measuredCpuAndUserTime && moduleStats.measuredCpuAndUserTime
+            if (moduleStats.memoryStats != null || moduleStats.dynamicMemoryStats != null) {
+                (memoryStats ?: MemoryStatsAccumulator().also { memoryStats = it }).add(moduleStats)
+            }
         }
 
         fun getStats(total: Boolean): UnitStats {
@@ -200,6 +206,8 @@ class StatsCalculator(val reportsData: ReportsData) {
                     )
                 },
                 jitTimeMillis = jitTimeMillis.let { if (total) it else it / size },
+                memoryStats = memoryStats?.phases?.mapValues { [_, memory] -> if (total) memory else memory / size },
+                dynamicMemoryStats = memoryStats?.dynamicPhaseList { if (total) it else it / size },
             )
         }
 

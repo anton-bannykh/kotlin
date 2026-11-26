@@ -27,6 +27,10 @@ import java.util.*
 abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presentableName: String) {
     companion object {
         private const val DEBUG_MODE: Boolean = false
+
+        /** `false` when the runtime lacks Java Flight Recorder, which the memory is tracked with. */
+        val isMemoryTrackingSupported: Boolean
+            get() = FlightRecorderSupport.isAvailable
     }
 
     private lateinit var thread: Thread
@@ -59,6 +63,17 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
     private var currentDynamicPhaseTime: Time? = null
     private var currentDynamicPhase: String? = null
     private val dynamicPhaseMeasurements = LinkedHashMap<Pair<PhaseType, String>, Time>()
+
+    // Random rather than a counter: compilers loaded by different class loaders of one process would count independently
+    internal var compilationId: Long = Random().nextLong()
+    private var phaseEvent: CompilationPhaseEvent? = null
+    private var dynamicPhaseEvent: CompilationPhaseEvent? = null
+    private var isMeasuring: Boolean = false
+    private var memoryRecording: PhaseMemoryRecording? = null
+    // Whether the phases are emitted as `CompilationPhaseEvent`s, inherited by the child managers
+    internal var tracksMemory: Boolean = false
+    // Null if the memory is not tracked
+    private var memoryMeasurements: MemoryStatsAccumulator? = null
 
     private val klibElementStats: SortedMap<String, Long> = sortedMapOf()
 
@@ -159,6 +174,8 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
             gcMeasurements.values.toList(),
             jitTimeMillis,
             extendedStats,
+            memoryMeasurements?.phases,
+            memoryMeasurements?.dynamicPhaseList(),
         )
     }
 
@@ -208,6 +225,10 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
 
         @OptIn(DeprecatedMeasurementForBackCompatibility::class)
         otherUnitStats.extendedStats?.let { extendedStats.addAll(it) }
+
+        if (otherUnitStats.memoryStats != null || otherUnitStats.dynamicMemoryStats != null) {
+            (memoryMeasurements ?: MemoryStatsAccumulator().also { memoryMeasurements = it }).add(otherUnitStats)
+        }
     }
 
     private fun TargetPlatform.getPlatformEnumValue(): PlatformType {
@@ -236,6 +257,32 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
         }
     }
 
+    /**
+     * Measures the compilation until the returned measurement is closed, which finishes the compilation, see [notifyCompilationFinished].
+     * Closing it finishes the compilation even when it fails, so the measurements are always final and the resources used
+     * for them are released.
+     *
+     * With [detailedPerf] and the extended statistics, it also records the memory used by the phases of this manager and
+     * of its children (see [PerformanceManagerImpl.createChildIfNeeded]), see [MemoryStats]. The phase running meanwhile,
+     * normally the initialization, is measured from now on.
+     *
+     * A compilation that is already measured, like the first stage of a one-stage Kotlin/Native compilation, gets a measurement
+     * that does nothing when closed, so the compilation is finished by the code that started measuring it.
+     */
+    fun measureCompilation(): AutoCloseable {
+        ensureNotFinalizedAndSameThread()
+        if (isMeasuring || isFinalized) return AutoCloseable {}
+        isMeasuring = true
+        if (detailedPerf && isExtendedStatsEnabled && isMemoryTrackingSupported) {
+            memoryRecording = PhaseMemoryRecording.startOrNull(compilationId)
+            tracksMemory = memoryRecording != null
+            if (phaseStartTime != null) {
+                phaseEvent = startPhaseEvent()
+            }
+        }
+        return AutoCloseable { notifyCompilationFinished() }
+    }
+
     open fun addSourcesStats(files: Int, lines: Int) {
         ensureNotFinalizedAndSameThread()
 
@@ -244,6 +291,7 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
     }
 
     fun notifyDynamicPhaseStarted(name: String) {
+        dynamicPhaseEvent = startPhaseEvent()
         currentDynamicPhaseTime = currentTime()
         currentDynamicPhase = name
     }
@@ -258,6 +306,8 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
             dynamicPhaseMeasurements[parentPhaseType to name] =
                 (dynamicPhaseMeasurements[parentPhaseType to name] ?: Time.ZERO) + (currentTime() - localCurrentDynamicPhaseTime)
         }
+        dynamicPhaseEvent?.finish(compilationId, parentPhaseType, name)
+        dynamicPhaseEvent = null
         currentDynamicPhaseTime = null
     }
 
@@ -274,6 +324,7 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
 
         phaseStartTime = currentTime()
         currentPhaseType = newPhaseType
+        phaseEvent = startPhaseEvent()
     }
 
     fun notifyPhaseFinished(phaseType: PhaseType) {
@@ -283,7 +334,7 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
         finishPhase(phaseType)
     }
 
-    open fun notifyCompilationFinished() {
+    protected open fun notifyCompilationFinished() {
         ensureNotFinalizedAndSameThread()
         isFinalized = true
 
@@ -296,6 +347,13 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
         // In this case, the current phase measurement is being finished here.
         @OptIn(PotentiallyIncorrectPhaseTimeMeasurement::class)
         notifyCurrentPhaseFinishedIfNeeded()
+
+        memoryRecording?.stop()?.let { phases ->
+            val measurements = memoryMeasurements ?: MemoryStatsAccumulator().also { memoryMeasurements = it }
+            phases.forEach { (phaseType, dynamicPhase, stats) -> measurements.add(phaseType, dynamicPhase, stats) }
+        }
+        memoryRecording = null
+        tracksMemory = false
 
         if (!isExtendedStatsEnabled) return
 
@@ -336,7 +394,13 @@ abstract class PerformanceManager(val targetPlatform: TargetPlatform, val presen
             phaseMeasurements[phaseType] = (phaseMeasurements[phaseType] ?: Time.ZERO) + (currentTime() - localPhaseStartTime)
         }
         phaseStartTime = null
+        phaseEvent?.finish(compilationId, phaseType, null)
+        phaseEvent = null
     }
+
+    // Loading `CompilationPhaseEvent` loads `jdk.jfr`, which is costly and fails on runtimes without it
+    private fun startPhaseEvent(): CompilationPhaseEvent? =
+        if (tracksMemory) CompilationPhaseEvent.startIfEnabled() else null
 
     internal fun <T> measureSideTime(phaseSideType: PhaseSideType, block: () -> T): T {
         ensureNotFinalizedAndSameThread()
@@ -452,6 +516,8 @@ class PerformanceManagerImpl(targetPlatform: TargetPlatform, presentableName: St
                         it.notifyPhaseFinished(PhaseType.Initialization)
                     }
                     it.compilerType = mainPerformanceManager.compilerType
+                    it.compilationId = mainPerformanceManager.compilationId
+                    it.tracksMemory = mainPerformanceManager.tracksMemory
                 }
             } else {
                 null

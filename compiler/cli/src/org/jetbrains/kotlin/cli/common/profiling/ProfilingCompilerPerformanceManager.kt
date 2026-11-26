@@ -57,6 +57,7 @@ class ProfilingCompilerPerformanceManager(
     override fun notifyCompilationFinished() {
         dumpProfile("final")
         stopProfiling()
+        super.notifyCompilationFinished()
     }
 
     companion object {

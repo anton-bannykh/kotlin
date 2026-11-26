@@ -45,6 +45,12 @@ class JvmCliPipeline(override val defaultPerformanceManager: PerformanceManager)
                 !allowNoSourceFiles &&
                 (script || expression != null)
 
+    // Like `setupJvmSpecificArguments`, which reports an error for an invalid value
+    override fun backendThreads(arguments: K2JVMCompilerArguments): Int {
+        val threads = arguments.backendThreads.toIntOrNull() ?: return 1
+        return if (threads == 0) Runtime.getRuntime().availableProcessors() else threads
+    }
+
     override fun isKaptMode(arguments: K2JVMCompilerArguments): Boolean {
         return arguments.pluginOptions.any { it.startsWith("plugin:org.jetbrains.kotlin.kapt3") }
     }

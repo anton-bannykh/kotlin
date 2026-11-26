@@ -1,0 +1,2 @@
+warning: the heap peaks and garbage collections reported for the backend phases overlap because '-Xbackend-threads' runs them in parallel: each phase counts those of the whole process while it runs, so a garbage collection is counted once for each phase running at that time. The allocated memory is measured per thread and is not affected.
+OK

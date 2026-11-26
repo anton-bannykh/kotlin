@@ -65,6 +65,9 @@ abstract class AbstractCliPipeline<A : CommonCompilerArguments> {
             arguments.allWarningsAsErrors,
             arguments.reportAllWarnings
         )
+        if (!isNativeOneStage) {
+            messageCollector.reportPhaseMemoryWarnings(arguments, backendThreads(arguments))
+        }
         val argumentsInput = ArgumentsPipelineArtifact(
             arguments,
             services,
@@ -85,13 +88,11 @@ abstract class AbstractCliPipeline<A : CommonCompilerArguments> {
         }
 
         return try {
-            val result = runPhasedPipeline(argumentsInput)
             // In the case of one-stage compilation, the performance manager is shared between
             // 2 pipelines: src -> klib (this one) and klib -> binary (subsequent).
-            // In this case we are not yet finished with the performance measurement and will finalize it
-            // after the subsequent pipeline finishes.
+            // In this case the compilation is measured by the code running both, which finishes the measurement and reports it.
+            val result = performanceManager.measureCompilation().use { runPhasedPipeline(argumentsInput) }
             if (!isNativeOneStage) {
-                performanceManager.notifyCompilationFinished()
                 if (arguments.reportPerf) {
                     messageCollector.report(CompilerMessageSeverity.LOGGING, "PERF: " + performanceManager.getTargetInfo())
                     performanceManager.forEachStringMeasurement {
@@ -182,6 +183,9 @@ abstract class AbstractCliPipeline<A : CommonCompilerArguments> {
     }
 
     protected open fun isKaptMode(arguments: A): Boolean = false
+
+    /** The number of threads the backend runs in. */
+    protected open fun backendThreads(arguments: A): Int = 1
 
     /**
      * In Native CLI there is a one-stage compilation mode, which is used when producing a binary from sources directly.

@@ -1,0 +1,6 @@
+$TESTDATA_DIR$/../reportPerf.kt
+-d
+$TEMP_DIR$
+-Xreport-perf=true
+-Xdetailed-perf=true
+-Xbackend-threads=2

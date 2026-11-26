@@ -68,6 +68,10 @@ data class UnitStats(
 
     @property:DeprecatedMeasurementForBackCompatibility
     val extendedStats: List<String>? = null,
+
+    // Null if the memory is not tracked, see `PerformanceManager.isMemoryTrackingSupported`
+    val memoryStats: Map<PhaseType, MemoryStats>? = null,
+    val dynamicMemoryStats: List<DynamicMemoryStats>? = null,
 ) : Comparable<UnitStats> {
     fun getTotalTime(): Time {
         return Time.ZERO +
@@ -217,7 +221,60 @@ data class GarbageCollectionStats(val kind: String, val millis: Long, val count:
     }
 }
 
+/**
+ * Memory used by a phase or a dynamic phase.
+ *
+ * [allocatedBytes] is allocated by the thread that ran the phase, so it is exact even when phases run in parallel.
+ * [peakHeapBytes] is the peak usage of the whole heap while the phase was running, so it includes whatever
+ * was in use when the phase started. Like [gcCount] and [gcPauseNanos], it is attributed to every phase
+ * running at the time, whatever thread or unit the phase belongs to.
+ *
+ * A phase measured several times under the same name, like a lowering applied per file, keeps the highest peak
+ * and sums up the rest.
+ */
+data class MemoryStats(
+    val peakHeapBytes: Long,
+    val allocatedBytes: Long,
+    val gcCount: Int,
+    val gcPauseNanos: Long,
+) {
+    operator fun plus(other: MemoryStats): MemoryStats = MemoryStats(
+        maxOf(peakHeapBytes, other.peakHeapBytes),
+        allocatedBytes + other.allocatedBytes,
+        gcCount + other.gcCount,
+        gcPauseNanos + other.gcPauseNanos,
+    )
+
+    /** Averages the summed up measurements, the peak stays the highest one. */
+    operator fun div(divider: Int): MemoryStats =
+        MemoryStats(peakHeapBytes, allocatedBytes / divider, gcCount / divider, gcPauseNanos / divider)
+}
+
 data class DynamicStats(val parentPhaseType: PhaseType, val name: String, val time: Time)
+
+data class DynamicMemoryStats(val parentPhaseType: PhaseType, val name: String, val memory: MemoryStats)
+
+/** Sums up the memory used by phases and dynamic phases measured several times or in several units, see [MemoryStats.plus]. */
+internal class MemoryStatsAccumulator {
+    val phases: SortedMap<PhaseType, MemoryStats> = sortedMapOf()
+    val dynamicPhases: LinkedHashMap<Pair<PhaseType, String>, MemoryStats> = LinkedHashMap()
+
+    fun add(phaseType: PhaseType, dynamicPhase: String?, memory: MemoryStats) {
+        if (dynamicPhase == null) {
+            phases.merge(phaseType, memory, MemoryStats::plus)
+        } else {
+            dynamicPhases.merge(phaseType to dynamicPhase, memory, MemoryStats::plus)
+        }
+    }
+
+    fun add(unitStats: UnitStats) {
+        unitStats.memoryStats?.forEach { [phaseType, memory] -> add(phaseType, dynamicPhase = null, memory) }
+        unitStats.dynamicMemoryStats?.forEach { add(it.parentPhaseType, it.name, it.memory) }
+    }
+
+    fun dynamicPhaseList(transform: (MemoryStats) -> MemoryStats = { it }): List<DynamicMemoryStats> =
+        dynamicPhases.map { [key, memory] -> DynamicMemoryStats(key.first, key.second, transform(memory)) }
+}
 
 data class KlibElementStats(val path: String, val size: Long)
 
@@ -262,6 +319,7 @@ val phaseSideTypeName = mapOf(
 
 fun PerformanceManager.forEachStringMeasurement(action: (String) -> Unit) {
     with(unitStats) {
+        val dynamicMemory = dynamicMemoryStats?.associateBy({ it.parentPhaseType to it.name }, { it.memory })
         forEachPhaseMeasurement { phaseType, time ->
             if (time == null) return@forEachPhaseMeasurement
 
@@ -271,7 +329,7 @@ fun PerformanceManager.forEachStringMeasurement(action: (String) -> Unit) {
                             "%12.3f loc/s".format(Locale.ENGLISH, getLinesPerSecond(time))
                         } else {
                             ""
-                        }
+                        } + memoryStats?.get(phaseType).formatMemory()
             )
 
             dynamicStats?.filter { it.parentPhaseType == phaseType }?.let { filteredDynamicStats ->
@@ -283,7 +341,7 @@ fun PerformanceManager.forEachStringMeasurement(action: (String) -> Unit) {
                                         "%12.3f loc/s ($dynamicName)".format(Locale.ENGLISH, getLinesPerSecond(dynamicTime))
                                     } else {
                                         " ($dynamicName)"
-                                    }
+                                    } + dynamicMemory?.get(phaseType to dynamicName).formatMemory()
                         )
                     }
                 } else {
@@ -327,6 +385,17 @@ fun PerformanceManager.forEachStringMeasurement(action: (String) -> Unit) {
         extendedStats?.forEach { action(it) }
     }
 }
+
+private fun MemoryStats?.formatMemory(): String {
+    if (this == null) return ""
+    return ", heap peak ${formatPeakHeap()}, allocated ${formatAllocated()}, $gcCount GCs (${formatGcPauses()})"
+}
+
+private const val BYTES_IN_MB = 1024 * 1024
+
+internal fun MemoryStats.formatPeakHeap(): String = "${peakHeapBytes / BYTES_IN_MB} MB"
+internal fun MemoryStats.formatAllocated(): String = "${allocatedBytes / BYTES_IN_MB} MB"
+internal fun MemoryStats.formatGcPauses(): String = "${TimeUnit.NANOSECONDS.toMillis(gcPauseNanos)} ms"
 
 val nanosInSecond = TimeUnit.SECONDS.toNanos(1)
 

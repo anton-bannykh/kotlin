@@ -124,9 +124,11 @@ class K2Native : CLICompiler<K2NativeCompilerArguments>() {
                 try {
                     setIdeaIoUseFallback()
 
-                    val code = doExecute(arguments, configuration, rootDisposable, services)
+                    collector.reportPhaseMemoryWarnings(arguments, configuration.get(CommonConfigurationKeys.PARALLEL_BACKEND_THREADS) ?: 1)
+                    val code = performanceManager.measureCompilation().use {
+                        doExecute(arguments, configuration, rootDisposable, services)
+                    }
 
-                    performanceManager.notifyCompilationFinished()
                     if (arguments.reportPerf) {
                         collector.report(LOGGING, "PERF: " + performanceManager.getTargetInfo())
                         performanceManager.forEachStringMeasurement {
