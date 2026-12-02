@@ -250,6 +250,13 @@ val proguard = tasks.register<CacheableProguardTask>("proguard") {
                     "../Classes/classes.jar",
                     jdkHome = it.metadata.installationPath.asFile
                 )!!
+            },
+            // Java Flight Recorder, used by the performance manager in `compiler.common`, is a separate jar in JDK 8u262+
+            javaLauncher.map {
+                firstFromJavaHomeThatExists(
+                    "jre/lib/jfr.jar",
+                    jdkHome = it.metadata.installationPath.asFile
+                )!!
             }
         )
     )
