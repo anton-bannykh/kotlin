@@ -56,6 +56,15 @@ data class LlvmPipelineConfig(
         val shouldInlineSafepoints: Boolean = false,
 ) {
     /**
+     * The module is the whole program and is going to be optimized by `lto<O3>`.
+     *
+     * Size-optimized builds are excluded: `lto<Oz>` inlines much less than `default<Oz>` does with [inlineThreshold],
+     * and the resulting code is noticeably slower without `default<Oz>`.
+     */
+    val isOptimizedClosedWorld: Boolean
+        get() = internalize && optimizationLevel == LlvmOptimizationLevel.AGGRESSIVE && sizeLevel == LlvmSizeLevel.NONE
+
+    /**
      * Create a copy of [LlvmPipelineConfig] setting up options to dump IR
      */
     internal fun copyConfiguringSaveIr(context: NativeBackendPhaseContext, phase: String): LlvmPipelineConfig {
@@ -329,7 +338,16 @@ class MandatoryOptimizationPipeline(config: LlvmPipelineConfig, performanceManag
 class ModuleOptimizationPipeline(config: LlvmPipelineConfig, performanceManager: PerformanceManager?, logger: LoggingContext? = null) :
         LlvmOptimizationPipeline(config, performanceManager, logger) {
     override val pipelineName = "llvm-default"
-    override val passes = listOf(config.modulePasses ?: "default<$optimizationFlag>")
+    override val passes = when {
+        config.modulePasses != null -> listOf(config.modulePasses)
+        // [LTOOptimizationPipeline] runs right after this pipeline over the same module.
+        // In an optimized closed-world compilation it is a complete whole-program pipeline,
+        // so running `default<O3>` first only makes LLVM optimize everything twice,
+        // including the code that `internalize` and `globaldce` are about to remove.
+        // Custom LTO passes might not be a complete pipeline, so keep the default one for them.
+        config.isOptimizedClosedWorld && config.ltoPasses == null -> emptyList()
+        else -> listOf("default<$optimizationFlag>")
+    }
 }
 
 class LTOOptimizationPipeline(config: LlvmPipelineConfig, performanceManager: PerformanceManager?, logger: LoggingContext? = null) :
